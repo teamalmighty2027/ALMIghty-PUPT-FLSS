@@ -290,6 +290,15 @@ export class AcademicYearComponent implements OnInit, OnDestroy {
    * @param program - The program to manage.
    */
   onManageCurriculum(program: Program) {
+    if (!Array.isArray(program.year_levels) || program.year_levels.length === 0) {
+      this.snackBar.open(
+        'No year levels found for this program.',
+        'Close',
+        { duration: 3000 }
+      );
+      return;
+    }
+
     const fields: DialogFieldConfig[] = [];
 
     this.curriculumService.getCurricula().subscribe((curricula) => {
@@ -371,11 +380,13 @@ export class AcademicYearComponent implements OnInit, OnDestroy {
           }
 
           const updatedYearLevels = program.year_levels.map((yearLevelObj) => {
-            const curriculumKey = `curriculumVersion${yearLevelObj.year_level}`;
+            const curriculumKey =
+              `curriculumVersion${yearLevelObj.year_level}`;
             const selectedCurriculumYear = result[curriculumKey];
+            const normalizedYear = String(selectedCurriculumYear ?? '').trim();
 
             const matchingCurriculum = curricula.find(
-              (c) => c.curriculum_year === selectedCurriculumYear
+              (c) => String(c.curriculum_year).trim() === normalizedYear
             );
 
             return {
@@ -405,6 +416,11 @@ export class AcademicYearComponent implements OnInit, OnDestroy {
                 },
                 (error) => {
                   console.error('Failed to update year levels:', error);
+                  this.snackBar.open(
+                    error?.message || 'Failed to update year levels.',
+                    'Close',
+                    { duration: 5000 }
+                  );
                 }
               );
           } else {
