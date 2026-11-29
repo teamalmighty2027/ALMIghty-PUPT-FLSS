@@ -344,15 +344,20 @@ export class SchedulingComponent
 
         let section: any = null;
         if (program && program.year_levels) {
-          // 1. Try to find a match with the exact same curriculum_id
-          const exactYearLvl = program.year_levels.find(y => 
-            y.year_level === Number(this.selectedYear) && 
-            y.curriculum_id === this.selectedCurriculumId
+          // 1. Try to find a non-empty match with the exact same curriculum_id
+          const exactYearLvl = program.year_levels.find(
+            (y) =>
+              y.year_level === Number(this.selectedYear) &&
+              y.curriculum_id === this.selectedCurriculumId
           );
           if (exactYearLvl) {
             for (const sem of exactYearLvl.semesters) {
-              const matchedSec = sem.sections.find(s => 
-                s.section_name.trim().toLowerCase() === this.selectedSection.trim().toLowerCase()
+              const matchedSec = sem.sections.find(
+                (s) =>
+                  s.section_name.trim().toLowerCase() ===
+                    this.selectedSection.trim().toLowerCase() &&
+                  Array.isArray(s.courses) &&
+                  s.courses.length > 0
               );
               if (matchedSec) {
                 section = matchedSec;
@@ -361,13 +366,17 @@ export class SchedulingComponent
             }
           }
 
-          // 2. If no exact curriculum match, fallback to any matching year level that has the section
+          // 2. Fallback to any matching year level with populated courses
           if (!section) {
             for (const y of program.year_levels) {
               if (y.year_level === Number(this.selectedYear)) {
                 for (const sem of y.semesters) {
-                  const matchedSec = sem.sections.find(s => 
-                    s.section_name.trim().toLowerCase() === this.selectedSection.trim().toLowerCase()
+                  const matchedSec = sem.sections.find(
+                    (s) =>
+                      s.section_name.trim().toLowerCase() ===
+                        this.selectedSection.trim().toLowerCase() &&
+                      Array.isArray(s.courses) &&
+                      s.courses.length > 0
                   );
                   if (matchedSec) {
                     section = matchedSec;
