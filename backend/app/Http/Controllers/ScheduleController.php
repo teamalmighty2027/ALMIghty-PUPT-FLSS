@@ -23,13 +23,15 @@ class ScheduleController extends Controller
     private $curriculumElectivesCache = [];
     private $electivesCache = [];
     /**
-     * Fetches schedules for a historical (non-active) academic year and semester.
+     * Fetches schedules for a historical (non-active) academic year and
+     * semester directly from saved section_courses and schedules.
      */
     public function getHistoricalSchedules(Request $request)
     {
         $validator = Validator::make($request->all(), [
-            'academic_year_id' => 'required|integer|exists:academic_years,academic_year_id',
-            'semester_id' => 'required|integer|exists:semesters,semester_id',
+            'academic_year_id' =>
+                'required|integer|exists:academic_years,academic_year_id',
+            'semester_id' => 'required|integer|in:1,2,3',
         ]);
 
         if ($validator->fails()) {
@@ -39,20 +41,57 @@ class ScheduleController extends Controller
             ], 422);
         }
 
-        $academicYearId = $request->input('academic_year_id');
-        $semesterId = $request->input('semester_id');
+        $academicYearId = (int) $request->input('academic_year_id');
+        $semesterId = (int) $request->input('semester_id');
 
-        // Fetch all assigned courses for the specified semester and academic year
-        $assignedCourses = Curriculum::from('curricula as c')
+        // Preload electives so historical elective slots match resolved codes
+        $this->loadElectiveCaches($academicYearId);
+
+        // Query saved historical schedules directly rather than gating on
+        // program_year_level_curricula, which may have been updated later.
+        $historicalRows = DB::table('sections_per_program_year as sppy')
+            ->join('programs as p', 'sppy.program_id', '=', 'p.program_id')
+            ->join(
+                'section_courses as sc',
+                'sc.sections_per_program_year_id',
+                '=',
+                'sppy.sections_per_program_year_id'
+            )
+            ->join(
+                'schedules as sch',
+                'sch.section_course_id',
+                '=',
+                'sc.section_course_id'
+            )
+            ->join(
+                'course_assignments as ca',
+                'ca.course_assignment_id',
+                '=',
+                'sc.course_assignment_id'
+            )
+            ->join(
+                'curricula_program as cp',
+                'cp.curricula_program_id',
+                '=',
+                'ca.curricula_program_id'
+            )
+            ->join('curricula as c', 'c.curriculum_id', '=', 'cp.curriculum_id')
+            ->join('semesters as s', 's.semester_id', '=', 'ca.semester_id')
+            ->join('courses as co', 'co.course_id', '=', 'ca.course_id')
+            ->leftJoin('faculty as f', 'f.id', '=', 'sch.faculty_id')
+            ->leftJoin('users as u', 'u.id', '=', 'f.user_id')
+            ->leftJoin('rooms as r', 'r.room_id', '=', 'sch.room_id')
+            ->where('sppy.academic_year_id', $academicYearId)
+            ->where('s.semester', $semesterId)
             ->select(
                 'p.program_id',
                 'p.program_code',
                 'p.program_title',
-                'cp.curricula_program_id',
                 'c.curriculum_id',
                 'c.curriculum_year',
-                'yl.year_level_id',
-                'yl.year as year_level',
+                'sppy.year_level',
+                'sppy.sections_per_program_year_id',
+                'sppy.section_name',
                 's.semester_id',
                 's.semester',
                 'ca.course_assignment_id',
@@ -63,72 +102,84 @@ class ScheduleController extends Controller
                 'co.lab_hours',
                 'co.units',
                 'co.tuition_hours',
-                'pylc.academic_year_id'
+                'sc.section_course_id',
+                'sc.is_copy',
+                'sch.schedule_id',
+                'sch.day',
+                'sch.start_time',
+                'sch.end_time',
+                'sch.faculty_id',
+                'sch.room_id',
+                'sch.elective_id',
+                'u.first_name',
+                'u.middle_name',
+                'u.last_name',
+                'u.suffix_name',
+                'u.email as faculty_email',
+                'r.room_code'
             )
-            ->join('curricula_program as cp', function ($join) {
-                $join->on('c.curriculum_id', '=', 'cp.curriculum_id')
-                    ->whereIn('c.status', ['Active']);
-            })
-            ->join('programs as p', function ($join) {
-                $join->on('cp.program_id', '=', 'p.program_id')
-                    ->where('p.status', 'Active');
-            })
-            ->join('year_levels as yl', 'cp.curricula_program_id', '=', 'yl.curricula_program_id')
-            ->join('semesters as s', 'yl.year_level_id', '=', 's.year_level_id')
-            ->join('program_year_level_curricula as pylc', function ($join) {
-                $join->on('pylc.program_id', '=', 'p.program_id')
-                    ->on('pylc.year_level', '=', 'yl.year')
-                    ->on('pylc.curriculum_id', '=', 'c.curriculum_id');
-            })
-            ->leftJoin('course_assignments as ca', function ($join) {
-                $join->on('ca.curricula_program_id', '=', 'cp.curricula_program_id')
-                    ->on('ca.semester_id', '=', 's.semester_id');
-            })
-            ->leftJoin('courses as co', function ($join) {
-                $join->on('ca.course_id', '=', 'co.course_id')
-                    ->orderBy('co.course_code');
-            })
-            ->where('s.semester', $semesterId)
-            ->where('pylc.academic_year_id', $academicYearId)
             ->orderBy('p.program_id')
-            ->orderBy('yl.year')
-            ->orderBy('s.semester')
+            ->orderBy('sppy.year_level')
+            ->orderBy('sppy.sections_per_program_year_id')
             ->orderBy('co.course_code')
             ->get();
 
-        // PRELOAD SECTIONS: Group by program_id and year_level
-        $allSections = DB::table('sections_per_program_year')
-            ->where('academic_year_id', $academicYearId)
-            ->get()
-            ->groupBy(function ($sec) {
-                return $sec->program_id . '-' . $sec->year_level;
-            });
-
-        // PRELOAD SECTION COURSES & SCHEDULES:
-        $courseAssignmentIds = $assignedCourses->pluck('course_assignment_id')->filter()->unique()->toArray();
-        $sectionCoursesData = SectionCourse::whereIn('course_assignment_id', $courseAssignmentIds)
-            ->with([
-                'schedule.faculty.user',
-                'schedule.room'
-            ])
-            ->get()
-            ->groupBy(function ($sc) {
-                return $sc->sections_per_program_year_id . '-' . $sc->course_assignment_id;
-            });
-
         $response = [];
 
-        foreach ($assignedCourses as $row) {
+        foreach ($historicalRows as $row) {
             $programIndex = $this->findOrCreateProgram($response, $row);
-            $yearLevelIndex = $this->findOrCreateYearLevel($response[$programIndex]['year_levels'], $row);
-            $semesterIndex = $this->findOrCreateSemester($response[$programIndex]['year_levels'][$yearLevelIndex]['semesters'], $row);
+            $yearLevelIndex = $this->findOrCreateYearLevel(
+                $response[$programIndex]['year_levels'],
+                $row
+            );
+            $semesterIndex = $this->findOrCreateSemester(
+                $response[$programIndex]['year_levels'][$yearLevelIndex]
+                         ['semesters'],
+                $row
+            );
+            $sectionIndex = $this->findOrCreateSection(
+                $response[$programIndex]['year_levels'][$yearLevelIndex]
+                         ['semesters'][$semesterIndex]['sections'],
+                $row
+            );
 
-            $key = $row->program_id . '-' . $row->year_level;
-            $sections = $allSections->get($key, []);
+            $facultyName = $this->formatHistoricalFacultyName($row);
+            $elective = $this->resolveCourseElective(
+                $row,
+                $row,
+                $academicYearId
+            );
 
-            foreach ($sections as $section) {
-                $this->assignHistoricalCourseToSectionAndSchedule($row, $section, $response[$programIndex]['year_levels'][$yearLevelIndex]['semesters'][$semesterIndex]['sections'], $sectionCoursesData);
-            }
+            $response[$programIndex]['year_levels'][$yearLevelIndex]
+                     ['semesters'][$semesterIndex]['sections']
+                     [$sectionIndex]['courses'][] = [
+                'course_id' => $row->course_id,
+                'course_code' => $elective['course_code'] ?? $row->course_code,
+                'course_title' => $elective['course_title']
+                    ?? $row->course_title,
+                'lec_hours' => $row->lec_hours,
+                'lab_hours' => $row->lab_hours,
+                'units' => $row->units,
+                'tuition_hours' => $row->tuition_hours,
+                'schedule' => [
+                    'schedule_id' => $row->schedule_id ?? null,
+                    'day' => $row->day ?? 'Not set',
+                    'start_time' => $row->start_time ?? 'Not set',
+                    'end_time' => $row->end_time ?? 'Not set',
+                    'room_id' => $row->room_id ?? null,
+                    'elective_id' => $row->elective_id ?? null,
+                    'elective_slot_name' => $elective['elective_slot_name'],
+                ],
+                'faculty_id' => $row->faculty_id ?? null,
+                'faculty_email' => $row->faculty_email,
+                'professor' => $facultyName,
+                'room' => [
+                    'room_id' => $row->room_id ?? null,
+                    'room_code' => $row->room_code ?? 'Not set',
+                ],
+                'section_course_id' => $row->section_course_id,
+                'is_copy' => $row->is_copy ?? 0,
+            ];
         }
 
         return response()->json([
@@ -139,70 +190,116 @@ class ScheduleController extends Controller
     }
 
     /**
-     * Optimized assignment using preloaded data
+     * Formats faculty name for historical schedule rows.
      */
-    private function assignHistoricalCourseToSectionAndSchedule(
-      $row, $section, &$sections, $sectionCoursesData
-    ) {
-        if (is_null($row->course_assignment_id)) {
-            return;
+    private function formatHistoricalFacultyName($row): string
+    {
+        if (!$row->last_name && !$row->first_name) {
+            return 'Not set';
         }
 
-        $sectionIndex = $this->findOrCreateSection($sections, $section);
+        $name = "{$row->last_name}, {$row->first_name}";
+        if ($row->middle_name) {
+            $name .= " {$row->middle_name}";
+        }
+        if ($row->suffix_name) {
+            $name .= " {$row->suffix_name}";
+        }
 
-        $key = $section->sections_per_program_year_id . '-' . $row->course_assignment_id;
-        $sectionCourses = $sectionCoursesData->get($key, []);
+        return $name;
+    }
 
-        foreach ($sectionCourses as $section_course) {
-            $existingSchedule = $section_course->schedule;
+    /**
+     * Loads curriculum electives and electives caches for a given academic year.
+     */
+    private function loadElectiveCaches(int $academicYearId): void
+    {
+        $this->curriculumElectivesCache = DB::table('curriculum_electives as ce')
+            ->join(
+                'electives as e',
+                'ce.selected_elective_id',
+                '=',
+                'e.elective_id'
+            )
+            ->where(function ($q) use ($academicYearId) {
+                $q->where('ce.academic_year_id', $academicYearId)
+                    ->orWhereNull('ce.academic_year_id');
+            })
+            ->select(
+                'ce.curriculum_id',
+                'ce.program_id',
+                'ce.year_level',
+                'ce.semester_id',
+                'e.elective_id',
+                'e.elective_slot_name',
+                'e.course_title',
+                'e.course_code',
+                'ce.academic_year_id'
+            )
+            ->get();
 
-            if (!$existingSchedule) {
-                continue;
-            }
+        $this->electivesCache = DB::table('electives')
+            ->select(
+                'elective_id',
+                'elective_slot_name',
+                'course_title',
+                'course_code'
+            )
+            ->get()
+            ->keyBy('elective_id');
+    }
 
-            $facultyName = 'Not set';
-            $facultyEmail = null;
-            if ($existingSchedule->faculty) {
-                $user = $existingSchedule->faculty->user;
-                if ($user) {
-                    $facultyName = $user->formatted_name;
-                    $facultyEmail = $user->email;
+    /**
+     * Resolves elective code, title, and slot name for a course schedule.
+     */
+    private function resolveCourseElective(
+        $row,
+        $schedule,
+        int $academicYearId
+    ): array {
+        $electiveId = $schedule->elective_id ?? null;
+
+        if (!$electiveId) {
+            $matchedElective = null;
+            foreach ($this->curriculumElectivesCache as $ce) {
+                if (
+                    $ce->curriculum_id == $row->curriculum_id &&
+                    $ce->program_id == $row->program_id &&
+                    $ce->year_level == $row->year_level &&
+                    $ce->semester_id == $row->semester_id &&
+                    strcasecmp($ce->elective_slot_name, $row->course_title) === 0
+                ) {
+                    if (
+                        is_null($matchedElective) ||
+                        (!is_null($ce->academic_year_id) &&
+                            (int) $ce->academic_year_id === $academicYearId)
+                    ) {
+                        $matchedElective = $ce;
+                    }
                 }
             }
 
-            $room = $existingSchedule->room;
-
-            if (!isset($sections[$sectionIndex]['courses'])) {
-                $sections[$sectionIndex]['courses'] = [];
+            if ($matchedElective) {
+                $electiveId = $matchedElective->elective_id;
             }
-
-            $sections[$sectionIndex]['courses'][] = [
-                'course_id' => $row->course_id,
-                'course_code' => $row->course_code,
-                'course_title' => $row->course_title,
-                'lec_hours' => $row->lec_hours,
-                'lab_hours' => $row->lab_hours,
-                'units' => $row->units,
-                'tuition_hours' => $row->tuition_hours,
-                'schedule' => [
-                    'schedule_id' => $existingSchedule->schedule_id ?? null,
-                    'day' => $existingSchedule->day ?? 'Not set',
-                    'start_time' => $existingSchedule->start_time ?? 'Not set',
-                    'end_time' => $existingSchedule->end_time ?? 'Not set',
-                    'room_id' => $existingSchedule->room_id ?? null,
-                    'elective_id' => $existingSchedule->elective_id ?? null,
-                ],
-                'faculty_id' => $existingSchedule->faculty_id ?? null,
-                'faculty_email' => $facultyEmail,
-                'professor' => $facultyName,
-                'room' => [
-                    'room_id' => $room ? $room->room_id : null,
-                    'room_code' => $room ? $room->room_code : 'Not set',
-                ],
-                'section_course_id' => $section_course->section_course_id,
-                'is_copy' => $section_course->is_copy,
-            ];
         }
+
+        if ($electiveId) {
+            $elective = $this->electivesCache->get($electiveId, null);
+            if ($elective) {
+                return [
+                    'elective_slot_name' => $elective->elective_slot_name,
+                    'course_title' => $elective->course_title,
+                    'course_code' => $elective->course_code,
+                ];
+            }
+        }
+
+        return [
+            'elective_slot_name' => null,
+            'course_title' => null,
+            'course_code' => null,
+        ];
     }
 
     /**
@@ -277,39 +374,7 @@ class ScheduleController extends Controller
             ->get()
             ->keyBy('room_id');
 
-        $this->curriculumElectivesCache = DB::table('curriculum_electives as ce')
-            ->join(
-                'electives as e',
-                'ce.selected_elective_id',
-                '=',
-                'e.elective_id'
-            )
-            ->where(function ($q) use ($activeAcademicYearId) {
-                $q->where('ce.academic_year_id', $activeAcademicYearId)
-                  ->orWhereNull('ce.academic_year_id');
-            })
-            ->select(
-                'ce.curriculum_id',
-                'ce.program_id',
-                'ce.year_level',
-                'ce.semester_id',
-                'e.elective_id',
-                'e.elective_slot_name',
-                'e.course_title',
-                'e.course_code',
-                'ce.academic_year_id'
-            )
-            ->get();
-
-        $this->electivesCache = DB::table('electives')
-            ->select(
-                'elective_id',
-                'elective_slot_name',
-                'course_title',
-                'course_code'
-            )
-            ->get()
-            ->keyBy('elective_id');
+        $this->loadElectiveCaches((int) $activeAcademicYearId);
 
         $allSections = DB::table('sections_per_program_year')
             ->where('academic_year_id', $activeAcademicYearId)
@@ -1047,50 +1112,14 @@ class ScheduleController extends Controller
                 $section_course->section_course_id
             );
 
-            $electiveTitle = null;
-            $electiveCode = null;
-            $electiveSlotName = null;
-
-            // Use the schedule's own elective_id first;
-            // fall back to the curriculum_electives assignment.
-            $electiveId = $schedule->elective_id ?? null;
-
-            if (!$electiveId) {
-                // Resolve from curriculum_electives cache
-                $matchedElective = null;
-                foreach ($this->curriculumElectivesCache as $ce) {
-                    if ($ce->curriculum_id == $row->curriculum_id &&
-                        $ce->program_id == $row->program_id &&
-                        $ce->year_level == $row->year_level &&
-                        $ce->semester_id == $row->semester_id) {
-
-                        if (strcasecmp(
-                            $ce->elective_slot_name,
-                            $row->course_title
-                        ) === 0) {
-                            if (is_null($matchedElective) ||
-                                (!is_null($ce->academic_year_id) &&
-                                 (int)$ce->academic_year_id ===
-                                 (int)$activeAcademicYearId)) {
-                                $matchedElective = $ce;
-                            }
-                        }
-                    }
-                }
-
-                if ($matchedElective) {
-                    $electiveId = $matchedElective->elective_id;
-                }
-            }
-
-            if ($electiveId) {
-                $elective = $this->electivesCache->get($electiveId, null);
-                if ($elective) {
-                    $electiveSlotName = $elective->elective_slot_name;
-                    $electiveTitle = $elective->course_title;
-                    $electiveCode  = $elective->course_code;
-                }
-            }
+            $elective = $this->resolveCourseElective(
+                $row,
+                $schedule,
+                (int) $activeAcademicYearId
+            );
+            $electiveTitle = $elective['course_title'];
+            $electiveCode = $elective['course_code'];
+            $electiveSlotName = $elective['elective_slot_name'];
 
             if (!isset($sections[$sectionIndex]['courses'])) {
                 $sections[$sectionIndex]['courses'] = [];
