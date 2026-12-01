@@ -1817,7 +1817,7 @@ export class SchedulingComponent
           maxWidth: '80rem',
           width: '95vw',
           height: 'auto',
-          maxHeight: '90vh',
+          maxHeight: '85dvh',
           autoFocus: true,
           data: {
             program: {

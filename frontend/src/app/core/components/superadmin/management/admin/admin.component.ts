@@ -368,7 +368,9 @@ export class AdminComponent implements OnInit, OnDestroy {
         adminId: admin.id,
         adminName: `${admin.first_name} ${admin.last_name}`,
       },
-      width: '600px',
+      width: 'min(92vw, 600px)',
+      maxWidth: '600px',
+      maxHeight: '85dvh',
       disableClose: false,
       autoFocus: true,
     });
