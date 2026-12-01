@@ -308,7 +308,8 @@ class AcademicYearController extends Controller
                         ->first();
 
                     if (!$existing) {
-                        // New program/year-level — always create
+                        // Enroll missing program/year-level without overwriting
+                        // existing per-year-level curriculum assignments.
                         ProgramYearLevelCurricula::create([
                             'academic_year_id' => $academicYearId,
                             'program_id'       => $program->program_id,
@@ -316,37 +317,41 @@ class AcademicYearController extends Controller
                             'curriculum_id'    => $latestCurriculumId,
                         ]);
                         $newProgramsEnrolled = true;
-                    } elseif ($curriculumChanged) {
-                        // Existing row — only update curriculum when it changed
-                        $existing->curriculum_id = $latestCurriculumId;
-                        $existing->save();
                     }
                 }
             }
 
             // Step 6: Ensure at least 1 section exists per program year level.
             // Always runs for the same reason as Step 5.
+            $newSectionsCreated = false;
+
             foreach ($activePrograms as $program) {
                 $numberOfYears = $program->number_of_years;
 
                 for ($yearLevel = 1; $yearLevel <= $numberOfYears; $yearLevel++) {
-                    SectionsPerProgramYear::firstOrCreate([
+                    $section = SectionsPerProgramYear::firstOrCreate([
                         'academic_year_id' => $academicYearId,
                         'program_id'       => $program->program_id,
                         'year_level'       => $yearLevel,
                         'section_name'     => '1',
                     ]);
+                    if ($section->wasRecentlyCreated) {
+                        $newSectionsCreated = true;
+                    }
                 }
             }
 
             // If nothing actually changed, roll back and inform the caller
-            if (!$curriculumChanged && !$newProgramsEnrolled) {
+            if (
+                !$curriculumChanged &&
+                !$newProgramsEnrolled &&
+                !$newSectionsCreated
+            ) {
                 DB::rollBack();
                 return response()->json([
                     'message' =>
-                        'No changes detected. Academic Year already uses '
-                        . 'the latest curriculum and all active programs '
-                        . 'are already enrolled.',
+                        'No changes detected. All active programs and '
+                        . 'sections are already enrolled.',
                 ], 200);
             }
 
@@ -777,14 +782,19 @@ class AcademicYearController extends Controller
     /**
      * Set the curriculum used of a program year level
      */
-    public function updateYearLevelCurricula(Request $request)
+    public function updateYearLevelCurricula(Request $request, $id = null)
     {
+        if ($id !== null) {
+            $request->merge(['academic_year_id' => $id]);
+        }
+
         $request->validate([
-            'academic_year_id' => 'required|integer',
-            'program_id' => 'required|integer',
-            'year_levels' => 'required|array',
+            'academic_year_id' => 'required|integer|exists:academic_years,academic_year_id',
+            'program_id' => 'required|integer|exists:programs,program_id',
+            'year_levels' => 'required|array|min:1',
             'year_levels.*.year_level' => 'required|integer',
-            'year_levels.*.curriculum_id' => 'required|integer',
+            'year_levels.*.curriculum_id' =>
+                'required|integer|exists:curricula,curriculum_id',
         ]);
 
         $academicYearId = $request->input('academic_year_id');
@@ -793,9 +803,10 @@ class AcademicYearController extends Controller
 
         $changes = [];
         $programCode = Program::find($programId)->program_code ?? 'Unknown';
-        
-        // Create a map of ID => Year to make logs human-readable (e.g., ID 1 => "2022")
-        $curriculaMap = Curriculum::pluck('curriculum_year', 'curriculum_id')->toArray();
+        $curriculaMap = Curriculum::pluck(
+            'curriculum_year',
+            'curriculum_id'
+        )->toArray();
 
         DB::beginTransaction();
         try {
@@ -803,23 +814,46 @@ class AcademicYearController extends Controller
                 $yearLevel = $yearLevelData['year_level'];
                 $curriculumId = $yearLevelData['curriculum_id'];
 
-                $programYearLevel = ProgramYearLevelCurricula::where('academic_year_id', $academicYearId)
+                $matchingRows = ProgramYearLevelCurricula::where(
+                    'academic_year_id',
+                    $academicYearId
+                )
                     ->where('program_id', $programId)
                     ->where('year_level', $yearLevel)
-                    ->first();
+                    ->orderBy('program_year_level_curricula_id')
+                    ->get();
 
-                $oldCurriculumId = $programYearLevel ? $programYearLevel->curriculum_id : null;
+                $programYearLevel = $matchingRows->first();
+                $oldCurriculumId = $programYearLevel
+                    ? $programYearLevel->curriculum_id
+                    : null;
 
                 if ($oldCurriculumId != $curriculumId) {
-                    $oldYear = $oldCurriculumId && isset($curriculaMap[$oldCurriculumId]) ? $curriculaMap[$oldCurriculumId] : 'None';
-                    $newYear = isset($curriculaMap[$curriculumId]) ? $curriculaMap[$curriculumId] : $curriculumId;
-                    
-                    $changes[] = "Year {$yearLevel} Curriculum: {$oldYear} → {$newYear}";
+                    $oldYear = $oldCurriculumId && isset($curriculaMap[$oldCurriculumId])
+                        ? $curriculaMap[$oldCurriculumId]
+                        : 'None';
+                    $newYear = isset($curriculaMap[$curriculumId])
+                        ? $curriculaMap[$curriculumId]
+                        : $curriculumId;
+
+                    $changes[] = "Year {$yearLevel} Curriculum: "
+                        . "{$oldYear} → {$newYear}";
                 }
 
                 if ($programYearLevel) {
                     $programYearLevel->curriculum_id = $curriculumId;
                     $programYearLevel->save();
+
+                    // Remove any duplicate rows for the same year level
+                    if ($matchingRows->count() > 1) {
+                        $duplicateIds = $matchingRows->slice(1)
+                            ->pluck('program_year_level_curricula_id')
+                            ->toArray();
+                        ProgramYearLevelCurricula::whereIn(
+                            'program_year_level_curricula_id',
+                            $duplicateIds
+                        )->delete();
+                    }
                 } else {
                     ProgramYearLevelCurricula::create([
                         'academic_year_id' => $academicYearId,
@@ -858,8 +892,12 @@ class AcademicYearController extends Controller
     /**
      * Set the number of sections in a program year level
      */
-    public function updateSections(Request $request)
+    public function updateSections(Request $request, $id = null)
     {
+        if ($id !== null) {
+            $request->merge(['academic_year_id' => $id]);
+        }
+
         $request->validate([
             'academic_year_id' => 'required|integer',
             'program_id' => 'required|integer',
