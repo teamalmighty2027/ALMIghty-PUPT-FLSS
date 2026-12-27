@@ -441,6 +441,61 @@ class ExternalController extends Controller
     }
 
     /**
+     * For: OJT Information System (OJTIMS)
+     * Returns a list of all OJT relevant courses with
+     * the assigned faculty members
+     */
+    public function internshipCourseList(Request $request) {
+      // If request contains parameter of academic year
+      if ($request->has('semester')) {
+        $activeSemester = $request->query('semester');
+      } else {
+        $activeSemester = $this->getActiveSemester();
+      }
+
+      if ($request->has('academic_year')) {
+        $activeAcademicYear = $request->query('academic_year');
+      } else {
+        $activeAcademicYear = $activeSemester->year_start . '-' . $activeSemester->year_end;
+      }
+
+      try {
+        # TODO: Implement query to retrieve OJT relevant courses with assigned faculty members
+
+        return response()->json([
+          'academic_year' => $activeAcademicYear,
+          'semester' => $activeSemester->semester,
+          'schedule' => [], # Object containing course schedule details
+          'course_details' => [
+            'lec_hours' => "",
+            'lab_hours' => "",
+            'course_code' => "",
+            'course_name' => "",
+            'course_id' => "",
+            'program' => "",
+            'program_code' => "",
+            'year_section' => "",
+          ],
+          'faculty' => [
+              'faculty_id' => "",
+              'faculty_code' => "",
+              'first_name' => "",
+              'middle_name' => "",
+              'last_name' => "",
+              'suffix_name' => "",
+              'idp_user_id' => "",
+          ]
+        ]);
+      } catch (\Exception $e) {
+        Log::error('Error retrieving internship course list: ' . $e->getMessage());
+        return response()->json([
+          'message' => 'Error retrieving internship course list',
+          'error' => $e->getMessage()
+        ], 500);
+      }
+    }
+
+    /**
      * For: Faculty Reportorial Requirements System (FRRS)
      * For: Online Research Repository (ORR)
      * Returns a list of all faculty members with their details

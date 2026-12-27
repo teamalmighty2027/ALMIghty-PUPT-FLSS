@@ -769,6 +769,16 @@ Route::prefix('v1')->group(function () {
     });
 
     /**
+     * Internship Course List Endpoint
+     * OJT Information System (OJTIMS)
+     */
+    Route::middleware(['check.hmac:ojtims'])->group(function () {
+      Route::get('/course-internship/{academic_year}/{semester}', 
+        [ExternalController::class, 'internshipCourseList']
+      );
+    });
+
+    /**
      * Faculty Profiles Endpoint
      * Dental Management System (DMS), Online Clinic Management System (OCMS)
      */
@@ -784,5 +794,3 @@ Route::prefix('v1')->group(function () {
     //     Route::get('/computer-laboratory-schedules', [ExternalController::class, 'labSchedules']);
     // });
 });
-
-// DEPRECATED: Webhook integration with FESR/HRIS is deprecated and has been removed.
