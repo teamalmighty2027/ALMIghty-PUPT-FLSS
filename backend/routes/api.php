@@ -773,9 +773,9 @@ Route::prefix('v1')->group(function () {
      * OJT Information System (OJTIMS)
      */
     Route::middleware(['check.hmac:ojtims'])->group(function () {
-      Route::get('/course-internship/{academic_year}/{semester}', 
-        [ExternalController::class, 'internshipCourseList']
-      );
+      Route::get('/course-internship', [
+        ExternalController::class, 'internshipCourseList'
+      ]);
     });
 
     /**

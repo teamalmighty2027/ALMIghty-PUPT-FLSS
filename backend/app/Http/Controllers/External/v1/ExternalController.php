@@ -18,6 +18,15 @@ use Throwable;
 
 class ExternalController extends Controller
 {
+    // Case-insensitive title patterns used to match OJT-related courses.
+    private const OJT_TITLE_KEYWORDS = [
+        '%practicum%',
+        '%internship%',
+        '%on the job%',
+        '%on-the-job%',
+        '%ojt%',
+    ];
+
     /**
      * API Health Check Endpoint
      * Checks database connectivity and returns a simple health status.
@@ -445,54 +454,62 @@ class ExternalController extends Controller
      * Returns a list of all OJT relevant courses with
      * the assigned faculty members
      */
-    public function internshipCourseList(Request $request) {
-      // If request contains parameter of academic year
-      if ($request->has('semester')) {
-        $activeSemester = $request->query('semester');
-      } else {
-        $activeSemester = $this->getActiveSemester();
-      }
+    public function internshipCourseList(Request $request)
+    {
+        $this->logExternalAccess($request, 'Internship course list');
 
-      if ($request->has('academic_year')) {
-        $activeAcademicYear = $request->query('academic_year');
-      } else {
-        $activeAcademicYear = $activeSemester->year_start . '-' . $activeSemester->year_end;
-      }
+        $academicYearParam = $request->query('academic_year');
+        $semesterParam = $request->query('semester');
 
-      try {
-        # TODO: Implement query to retrieve OJT relevant courses with assigned faculty members
+        if (
+            $academicYearParam !== null
+            && $academicYearParam !== ''
+            && ($semesterParam === null || $semesterParam === '')
+        ) {
+            return response()->json([
+                'message' => 'The semester query parameter is required '
+                    . 'when academic_year is provided. Accepted values: '
+                    . '1, 2, 3.',
+            ], 400);
+        }
 
-        return response()->json([
-          'academic_year' => $activeAcademicYear,
-          'semester' => $activeSemester->semester,
-          'schedule' => [], # Object containing course schedule details
-          'course_details' => [
-            'lec_hours' => "",
-            'lab_hours' => "",
-            'course_code' => "",
-            'course_name' => "",
-            'course_id' => "",
-            'program' => "",
-            'program_code' => "",
-            'year_section' => "",
-          ],
-          'faculty' => [
-              'faculty_id' => "",
-              'faculty_code' => "",
-              'first_name' => "",
-              'middle_name' => "",
-              'last_name' => "",
-              'suffix_name' => "",
-              'idp_user_id' => "",
-          ]
-        ]);
-      } catch (\Exception $e) {
-        Log::error('Error retrieving internship course list: ' . $e->getMessage());
-        return response()->json([
-          'message' => 'Error retrieving internship course list',
-          'error' => $e->getMessage()
-        ], 500);
-      }
+        try {
+            $context = $this->resolveInternshipTermContext(
+                $academicYearParam,
+                $semesterParam
+            );
+
+            if (isset($context['response'])) {
+                return $context['response'];
+            }
+
+            $rows = $this->fetchInternshipCourseRows(
+                $context['academic_year_id'],
+                $context['semester_number'],
+                $context['require_published'],
+                $context['publication_semester_id']
+            );
+
+            $academicYearLabel = $context['year_start']
+                . '-' . $context['year_end'];
+
+            $payload = $this->formatInternshipCourseRows(
+                $rows,
+                $academicYearLabel,
+                $context['semester_number']
+            );
+
+            return response()->json($payload);
+        } catch (Throwable $e) {
+            Log::error(
+                'Error retrieving internship course list: '
+                . $e->getMessage()
+            );
+
+            return response()->json([
+                'message' => 'Error retrieving internship course list',
+            ], 500);
+        }
     }
 
     /**
@@ -1248,5 +1265,322 @@ class ExternalController extends Controller
             3 => 'Summer Semester',
             default => 'Unknown Semester'
         };
+    }
+
+    // Resolves the academic year, semester, and publication rules for OJT.
+    private function resolveInternshipTermContext(
+        ?string $academicYearParam,
+        ?string $semesterParam
+    ): array {
+        if ($semesterParam !== null && $semesterParam !== '') {
+            return $this->resolveExplicitTermContext(
+                $academicYearParam,
+                $semesterParam
+            );
+        }
+
+        $activeSemester = $this->getActiveSemester();
+
+        if (! $activeSemester) {
+            return [
+                'response' => response()->json([
+                    'message' => 'No active semester found.',
+                ], 404),
+            ];
+        }
+
+        if (! $this->checkPublishedSchedules($activeSemester)) {
+            return [
+                'response' => $this->buildUnpublishedResponse($activeSemester),
+            ];
+        }
+
+        return [
+            'academic_year_id' => (int) $activeSemester->academic_year_id,
+            'year_start' => $activeSemester->year_start,
+            'year_end' => $activeSemester->year_end,
+            'semester_number' => (int) $activeSemester->semester,
+            'require_published' => true,
+            'publication_semester_id' => (int) $activeSemester->semester_id,
+        ];
+    }
+
+    // Resolves explicit semester/AY params and bypasses publication checks.
+    private function resolveExplicitTermContext(
+        ?string $academicYearParam,
+        string $semesterParam
+    ): array {
+        $trimmedSemester = trim($semesterParam);
+
+        if (! preg_match('/^[123]$/', $trimmedSemester)) {
+            return [
+                'response' => response()->json([
+                    'message' => 'Invalid semester parameter. '
+                        . 'Accepted values: 1, 2, 3.',
+                ], 400),
+            ];
+        }
+
+        $semesterNumber = (int) $trimmedSemester;
+
+        if ($academicYearParam !== null && $academicYearParam !== '') {
+            if (! preg_match('/^(\d{4})-(\d{4})$/', $academicYearParam, $m)) {
+                return [
+                    'response' => response()->json([
+                        'message' => 'Invalid academic_year format. '
+                            . 'Expected YYYY-YYYY.',
+                    ], 400),
+                ];
+            }
+
+            $academicYearRow = DB::table('academic_years')
+                ->where('year_start', '=', (int) $m[1])
+                ->where('year_end', '=', (int) $m[2])
+                ->first();
+
+            if (! $academicYearRow) {
+                return [
+                    'response' => response()->json([
+                        'message' => 'Academic year not found.',
+                    ], 404),
+                ];
+            }
+
+            return [
+                'academic_year_id' => (int) $academicYearRow->academic_year_id,
+                'year_start' => $academicYearRow->year_start,
+                'year_end' => $academicYearRow->year_end,
+                'semester_number' => $semesterNumber,
+                'require_published' => false,
+                'publication_semester_id' => null,
+            ];
+        }
+
+        $activeSemester = $this->getActiveSemester();
+
+        if (! $activeSemester) {
+            return [
+                'response' => response()->json([
+                    'message' => 'No active semester found.',
+                ], 404),
+            ];
+        }
+
+        return [
+            'academic_year_id' => (int) $activeSemester->academic_year_id,
+            'year_start' => $activeSemester->year_start,
+            'year_end' => $activeSemester->year_end,
+            'semester_number' => $semesterNumber,
+            'require_published' => false,
+            'publication_semester_id' => null,
+        ];
+    }
+
+    // Fetches standard-curriculum OJT courses with schedules and faculty.
+    private function fetchInternshipCourseRows(
+        int $academicYearId,
+        int $semesterNumber,
+        bool $requirePublished,
+        ?int $publicationSemesterId
+    ) {
+        try {
+        $query = DB::table('section_courses')
+            ->join(
+                'sections_per_program_year',
+                'sections_per_program_year.sections_per_program_year_id',
+                '=',
+                'section_courses.sections_per_program_year_id'
+            )
+            ->join(
+                'programs',
+                'programs.program_id',
+                '=',
+                'sections_per_program_year.program_id'
+            )
+            ->join(
+                'course_assignments',
+                'course_assignments.course_assignment_id',
+                '=',
+                'section_courses.course_assignment_id'
+            )
+            ->join(
+                'semesters as ca_semesters',
+                'ca_semesters.semester_id',
+                '=',
+                'course_assignments.semester_id'
+            )
+            ->join(
+                'courses',
+                'courses.course_id',
+                '=',
+                'course_assignments.course_id'
+            )
+            ->leftJoin(
+                'schedules',
+                'schedules.section_course_id',
+                '=',
+                'section_courses.section_course_id'
+            )
+            ->leftJoin('rooms', 'schedules.room_id', '=', 'rooms.room_id')
+            ->leftJoin('faculty', 'schedules.faculty_id', '=', 'faculty.id')
+            ->leftJoin('users', 'faculty.user_id', '=', 'users.id');
+
+        if ($requirePublished && $publicationSemesterId !== null) {
+            $query->join(
+                'faculty_schedule_publication',
+                function ($join) use (
+                    $academicYearId,
+                    $publicationSemesterId
+                ) {
+                    $join->on(
+                        'faculty_schedule_publication.faculty_id',
+                        '=',
+                        'faculty.id'
+                    )
+                        ->where(
+                            'faculty_schedule_publication.academic_year_id',
+                            '=',
+                            $academicYearId
+                        )
+                        ->where(
+                            'faculty_schedule_publication.semester_id',
+                            '=',
+                            $publicationSemesterId
+                        )
+                        ->where(
+                            'faculty_schedule_publication.is_published',
+                            '=',
+                            1
+                        );
+                }
+            );
+        }
+
+        return $query
+            ->where(
+                'sections_per_program_year.academic_year_id',
+                '=',
+                $academicYearId
+            )
+            ->where('ca_semesters.semester', '=', $semesterNumber)
+            ->where(function ($subQuery) {
+                foreach (self::OJT_TITLE_KEYWORDS as $pattern) {
+                    $subQuery->orWhereRaw(
+                        'LOWER(courses.course_title) LIKE ?',
+                        [$pattern]
+                    );
+                }
+            })
+            ->select(
+                'ca_semesters.semester',
+                'section_courses.section_course_id',
+                'courses.course_id',
+                'courses.course_code',
+                'courses.course_title',
+                'courses.lec_hours',
+                'courses.lab_hours',
+                'programs.program_title as program',
+                'programs.program_code',
+                'sections_per_program_year.year_level',
+                'sections_per_program_year.section_name',
+                'schedules.schedule_id',
+                'schedules.day',
+                'schedules.start_time',
+                'schedules.end_time',
+                'rooms.room_id',
+                'rooms.room_code',
+                'faculty.id as faculty_id',
+                'users.code as faculty_code',
+                'users.first_name',
+                'users.middle_name',
+                'users.last_name',
+                'users.suffix_name',
+                'faculty.idp_user_id'
+            )
+            ->orderBy('programs.program_code')
+            ->orderBy('sections_per_program_year.year_level')
+            ->orderBy('sections_per_program_year.section_name')
+            ->orderBy('courses.course_code')
+            ->orderBy('schedules.day')
+            ->orderBy('schedules.start_time')
+            ->get();
+        } catch (\Exception $e) {
+            Log::error('Error fetching internship course rows', [
+                'academic_year_id' => $academicYearId,
+                'semester_number' => $semesterNumber,
+                'require_published' => $requirePublished,
+                'publication_semester_id' => $publicationSemesterId,
+                'error_message' => $e->getMessage(),  
+            ]);
+
+            return response()->json([
+                'message' => 'An error occurred while fetching internship course rows.',
+                'error' => $e->getMessage(),
+            ], 500);
+        }
+    }
+
+    // Groups flat OJT rows into Option B array matching the OJTIMS schema.
+    private function formatInternshipCourseRows(
+        $rows,
+        string $academicYearLabel,
+        int $semesterNumber
+    ): array {
+        $semesterLabel = $this->formatSemesterLabel($semesterNumber);
+
+        return $rows
+            ->groupBy(function ($row) {
+                $facultyKey = $row->faculty_id ?? 'unassigned';
+
+                return $row->section_course_id . '_' . $facultyKey;
+            })
+            ->map(function ($group) use ($academicYearLabel, $semesterLabel) {
+                $first = $group->first();
+
+                $scheduleItems = $group
+                    ->filter(fn ($item) => $item->schedule_id !== null)
+                    ->map(function ($item) {
+                        return [
+                            'schedule_id' => $item->schedule_id,
+                            'day' => $item->day,
+                            'start_time' => $item->start_time,
+                            'end_time' => $item->end_time,
+                            'room_id' => $item->room_id ?? 'TBA',
+                            'room_code' => $item->room_code ?? 'TBA',
+                        ];
+                    })
+                    ->values()
+                    ->all();
+
+                $faculty = $first->faculty_id ? [
+                    'faculty_id' => $first->faculty_id,
+                    'faculty_code' => $first->faculty_code,
+                    'first_name' => $first->first_name,
+                    'middle_name' => $first->middle_name,
+                    'last_name' => $first->last_name,
+                    'suffix_name' => $first->suffix_name,
+                    'idp_user_id' => $first->idp_user_id,
+                ] : null;
+
+                return [
+                    'academic_year' => $academicYearLabel,
+                    'semester' => $semesterLabel,
+                    'schedule' => $scheduleItems,
+                    'course_details' => [
+                        'lec_hours' => $first->lec_hours,
+                        'lab_hours' => $first->lab_hours,
+                        'course_code' => $first->course_code,
+                        'course_name' => $first->course_title,
+                        'course_id' => $first->course_id,
+                        'program' => $first->program,
+                        'program_code' => $first->program_code,
+                        'year_section' => $first->year_level
+                            . '-' . $first->section_name,
+                    ],
+                    'faculty' => $faculty,
+                ];
+            })
+            ->values()
+            ->all();
     }
 }
