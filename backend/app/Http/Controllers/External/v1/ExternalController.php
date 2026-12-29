@@ -493,17 +493,25 @@ class ExternalController extends Controller
             $academicYearLabel = $context['year_start']
                 . '-' . $context['year_end'];
 
-            $payload = $this->formatInternshipCourseRows(
-                $rows,
-                $academicYearLabel,
+            $semesterLabel = $this->formatSemesterLabel(
                 $context['semester_number']
             );
 
-            return response()->json($payload);
+            $internshipCourses = $this->formatInternshipCourseRows($rows);
+
+            return response()->json([
+                'semester' => $semesterLabel,
+                'academic_year' => $academicYearLabel,
+                'internship_courses' => $internshipCourses,
+            ]);
         } catch (Throwable $e) {
             Log::error(
-                'Error retrieving internship course list: '
-                . $e->getMessage()
+                'Error retrieving internship course list',
+                [
+                    'academic_year' => $academicYearParam,
+                    'semester' => $semesterParam,
+                    'error_message' => $e->getMessage(),
+                ]
             );
 
             return response()->json([
@@ -1323,6 +1331,18 @@ class ExternalController extends Controller
 
         $semesterNumber = (int) $trimmedSemester;
 
+        $semesterExists = DB::table('semesters')
+            ->where('semester', '=', $semesterNumber)
+            ->exists();
+
+        if (! $semesterExists) {
+            return [
+                'response' => response()->json([
+                    'message' => 'Semester not found.',
+                ], 404),
+            ];
+        }
+
         if ($academicYearParam !== null && $academicYearParam !== '') {
             if (! preg_match('/^(\d{4})-(\d{4})$/', $academicYearParam, $m)) {
                 return [
@@ -1383,7 +1403,7 @@ class ExternalController extends Controller
         bool $requirePublished,
         ?int $publicationSemesterId
     ) {
-        try {
+      try {
         $query = DB::table('section_courses')
             ->join(
                 'sections_per_program_year',
@@ -1504,41 +1524,39 @@ class ExternalController extends Controller
             ->orderBy('schedules.day')
             ->orderBy('schedules.start_time')
             ->get();
-        } catch (\Exception $e) {
+      } catch (\Exception $e) {
             Log::error('Error fetching internship course rows', [
+                'error' => $e->getMessage(),
                 'academic_year_id' => $academicYearId,
                 'semester_number' => $semesterNumber,
                 'require_published' => $requirePublished,
                 'publication_semester_id' => $publicationSemesterId,
-                'error_message' => $e->getMessage(),  
             ]);
-
             return response()->json([
-                'message' => 'An error occurred while fetching internship course rows.',
-                'error' => $e->getMessage(),
+                'message' => 'Internal server error while fetching internship course rows.',
             ], 500);
-        }
+      }
     }
 
-    // Groups flat OJT rows into Option B array matching the OJTIMS schema.
-    private function formatInternshipCourseRows(
-        $rows,
-        string $academicYearLabel,
-        int $semesterNumber
-    ): array {
-        $semesterLabel = $this->formatSemesterLabel($semesterNumber);
-
+    // Groups flat OJT rows by course, section, and faculty preserving slots.
+    private function formatInternshipCourseRows($rows): array
+    {
         return $rows
             ->groupBy(function ($row) {
                 $facultyKey = $row->faculty_id ?? 'unassigned';
+                $yearSection = $row->year_level . '-' . $row->section_name;
 
-                return $row->section_course_id . '_' . $facultyKey;
+                return $row->course_id . '_'
+                    . $row->program_code . '_'
+                    . $yearSection . '_'
+                    . $facultyKey;
             })
-            ->map(function ($group) use ($academicYearLabel, $semesterLabel) {
+            ->map(function ($group) {
                 $first = $group->first();
 
                 $scheduleItems = $group
                     ->filter(fn ($item) => $item->schedule_id !== null)
+                    ->sortBy(['day', 'start_time'])
                     ->map(function ($item) {
                         return [
                             'schedule_id' => $item->schedule_id,
@@ -1563,8 +1581,6 @@ class ExternalController extends Controller
                 ] : null;
 
                 return [
-                    'academic_year' => $academicYearLabel,
-                    'semester' => $semesterLabel,
                     'schedule' => $scheduleItems,
                     'course_details' => [
                         'lec_hours' => $first->lec_hours,
